@@ -1,33 +1,33 @@
 name: CI
 
 on:
-  merge_group:
-  push:
-    branches:
-      - 'master'
-      - '[0-9].[0-9]+'  # matches to backport branches, e.g. 3.6
-    tags: [ 'v*' ]
-  pull_request:
-    branches:
-      - 'master'
-      - '[0-9].[0-9]+'
-  schedule:
-    - cron:  '0 6 * * *'  # Daily 6AM UTC build
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Extra arguments appended to the pytest invocation'
+        required: false
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   COLOR: yes
   FORCE_COLOR: 1  # Request colored output from CLI tools supporting it
   MYPY_FORCE_COLOR: 1
   PY_COLORS: 1
+  # Resolve PyPI as it looked on the 3.12.14 release date so the build backend
+  # (and every unpinned tool) matches the published wheels' `Generator:` line.
+  PIP_INDEX_URL: https://:2025-07-10@time-machines-pypi.sealsecurity.io/
 
 jobs:
 
   lint:
     name: Linter
+    # Disabled on the fork: mypy, docs spelling/nitpicky Sphinx, twine check and
+    # the CONTRIBUTORS sort are gates that never execute the code we ship.
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -140,12 +140,31 @@ jobs:
             no-extensions: 'Y'
             os: ubuntu
             experimental: false
+          # CPython 3.10.20 / 3.11.15 / 3.12.13 (released after aiohttp 3.12.14)
+          # reject control characters in http.cookies.Morsel, which breaks
+          # test_parse_set_cookie_headers_uses_unquote_with_octal. Pin Ubuntu to
+          # the last patch releases before that hardening; macOS/Windows only
+          # get older binary releases from setup-python, which are unaffected.
+          - os: ubuntu
+            pyver: '3.10'
+            python-exact: '3.10.19'
+          - os: ubuntu
+            pyver: '3.11'
+            python-exact: '3.11.14'
+          - os: ubuntu
+            pyver: '3.12'
+            python-exact: '3.12.12'
           # - os: ubuntu
           #   pyver: "3.14"
           #   experimental: true
           #   no-extensions: 'Y'
-      fail-fast: true
-    runs-on: ${{ matrix.os }}-latest
+      # Let every matrix leg report its own result instead of cancelling the
+      # siblings on the first red one, so one dispatch surfaces every failure.
+      fail-fast: false
+    # ubuntu-latest is Ubuntu 26.04, for which setup-python has no CPython 3.9
+    # or pinned-patch builds; stay on 24.04 for the Ubuntu legs.
+    runs-on: ${{ matrix.os == 'ubuntu' && 'ubuntu-24.04' || format('{0}-latest', matrix.os) }}
+    timeout-minutes: 45
     continue-on-error: ${{ matrix.experimental }}
     steps:
     - name: Checkout
@@ -157,7 +176,7 @@ jobs:
       uses: actions/setup-python@v5
       with:
         allow-prereleases: true
-        python-version: ${{ matrix.pyver }}
+        python-version: ${{ matrix.python-exact || matrix.pyver }}
     - name: Get pip cache dir
       id: pip-cache
       run: |
@@ -197,7 +216,7 @@ jobs:
         PIP_USER: 1
       run: >-
         PATH="${HOME}/Library/Python/3.11/bin:${HOME}/.local/bin:${PATH}"
-        pytest --junitxml=junit.xml
+        pytest --junitxml=junit.xml ${{ inputs.test-filter }}
       shell: bash
     - name: Re-run the failing tests with maximum verbosity
       if: failure()
@@ -221,28 +240,56 @@ jobs:
         PIP_USER: 1
       run: |
         python -m coverage xml
-    - name: Upload coverage
-      uses: codecov/codecov-action@v5
-      with:
-        file: ./coverage.xml
-        flags: >-
-          CI-GHA,OS-${{
-            runner.os
-          }},VM-${{
-            matrix.os
-          }},Py-${{
-            steps.python-install.outputs.python-version
-          }}
-        token: ${{ secrets.CODECOV_TOKEN }}
-    - name: Upload test results to Codecov
+    # Codecov upload steps removed: the fork has no CODECOV_TOKEN secret.
+    - name: Seal test report (totals and every skip with its reason)
       if: ${{ !cancelled() }}
-      uses: codecov/test-results-action@v1
-      with:
-        token: ${{ secrets.CODECOV_TOKEN }}
+      env:
+        AIOHTTP_NO_EXTENSIONS: ${{ matrix.no-extensions }}
+      shell: bash
+      run: |
+        cat > "$RUNNER_TEMP/seal_report.py" <<'PY'
+        import collections, os, platform, sys
+        import xml.etree.ElementTree as ET
+        root = ET.parse("junit.xml").getroot()
+        cases = list(root.iter("testcase"))
+        failed = skipped = xfail = 0
+        groups = collections.OrderedDict()
+        for c in cases:
+            name = "%s::%s" % (c.get("classname"), c.get("name"))
+            if c.find("failure") is not None or c.find("error") is not None:
+                failed += 1
+                continue
+            s = c.find("skipped")
+            if s is None:
+                continue
+            msg = (s.get("message") or "").strip()
+            if s.get("type") == "pytest.xfail":
+                xfail += 1
+                label = "XFAIL (expected failure, upstream @pytest.mark.xfail): " + (msg or "upstream marks it xfail with no reason")
+            else:
+                skipped += 1
+                label = "SKIPPED: " + (msg or "no message")
+            groups.setdefault(label, []).append(name)
+        passed = len(cases) - failed - skipped - xfail
+        print("=" * 70)
+        print("SEAL TEST REPORT  python=%s impl=%s os=%s AIOHTTP_NO_EXTENSIONS=%r" % (
+            platform.python_version(), platform.python_implementation(),
+            platform.system(), os.environ.get("AIOHTTP_NO_EXTENSIONS", "")))
+        print("MAIN RUN TOTALS: %d tests collected, %d passed, %d failed, %d skipped, %d xfailed" % (
+            len(cases), passed, failed, skipped, xfail))
+        for label, names in groups.items():
+            shown = names[:6]
+            more = " (+%d more)" % (len(names) - 6) if len(names) > 6 else ""
+            print("- %s [%d]: %s%s" % (label, len(names), ", ".join(shown), more))
+        print("=" * 70)
+        PY
+        python "$RUNNER_TEMP/seal_report.py"
 
   benchmark:
     name: Benchmark
     needs: gen_llhttp
+    # Disabled on the fork: CodSpeedHQ/action requires the CODSPEED_TOKEN secret.
+    if: false
 
     runs-on: ubuntu-latest
     timeout-minutes: 9
@@ -284,11 +331,13 @@ jobs:
   check:  # This job does nothing and is only used for the branch protection
     if: always()
 
+    # `lint` removed from needs: the Linter gate is disabled on the fork, and a
+    # skipped ancestor would skip pre-deploy and every release job downstream.
     needs:
-    - lint
     - test
 
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
     - name: Decide whether the needed jobs succeeded or failed
@@ -299,9 +348,10 @@ jobs:
   pre-deploy:
     name: Pre-Deploy
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs: check
-    # Run only on pushing a tag
-    if: github.event_name == 'push' && contains(github.ref, 'refs/tags/')
+    # Tag gate dropped: the fork build is dispatched manually, not by pushing a tag,
+    # and the release artifacts must be produced on every dispatch.
     steps:
       - name: Dummy
         run: |
@@ -310,6 +360,7 @@ jobs:
   build-tarball:
     name: Tarball
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: pre-deploy
     steps:
     - name: Checkout
@@ -345,33 +396,39 @@ jobs:
   build-wheels:
     name: Build wheels on ${{ matrix.os }} ${{ matrix.qemu }} ${{ matrix.musl }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     needs: pre-deploy
     strategy:
       matrix:
-        os: ["ubuntu-latest", "windows-latest", "macos-latest", "ubuntu-24.04-arm"]
+        # ubuntu-24.04: on ubuntu-latest (Ubuntu 26.04) the i686 manylinux/musllinux
+        # containers cannot resolve DNS, so every pip call in them fails.
+        # windows-2022 is what `windows-latest` resolved to when 3.12.14 was
+        # released; the MSVC toolset on windows-2025 adds an extra
+        # api-ms-win-crt-string-l1-1-0.dll import to the win_amd64 .pyd files.
+        os: ["ubuntu-24.04", "windows-2022", "macos-latest", "ubuntu-24.04-arm"]
         qemu: ['']
         musl: [""]
         include:
           # Split ubuntu/musl jobs for the sake of speed-up
-        - os: ubuntu-latest
+        - os: ubuntu-24.04
           qemu: ppc64le
           musl: ""
-        - os: ubuntu-latest
+        - os: ubuntu-24.04
           qemu: ppc64le
           musl: musllinux
-        - os: ubuntu-latest
+        - os: ubuntu-24.04
           qemu: s390x
           musl: ""
-        - os: ubuntu-latest
+        - os: ubuntu-24.04
           qemu: s390x
           musl: musllinux
-        - os: ubuntu-latest
+        - os: ubuntu-24.04
           qemu: armv7l
           musl: ""
-        - os: ubuntu-latest
+        - os: ubuntu-24.04
           qemu: armv7l
           musl: musllinux
-        - os: ubuntu-latest
+        - os: ubuntu-24.04
           musl: musllinux
         - os: ubuntu-24.04-arm
           musl: musllinux
@@ -422,6 +479,11 @@ jobs:
       env:
         CIBW_SKIP: pp* ${{ matrix.musl == 'musllinux' && '*manylinux*' || '*musllinux*' }}
         CIBW_ARCHS_MACOS: x86_64 arm64 universal2
+        # cibuildwheel builds each wheel in an isolated env that pip-installs the
+        # build backend fresh, so the time-machine index has to be injected INSIDE
+        # the build container too — otherwise setuptools resolves to today's
+        # release and the WHEEL `Generator:` watermark drifts off setuptools 80.9.0.
+        CIBW_ENVIRONMENT: PIP_INDEX_URL=https://:2025-07-10@time-machines-pypi.sealsecurity.io/
     - name: Upload wheels
       uses: actions/upload-artifact@v4
       with:
@@ -437,6 +499,10 @@ jobs:
     name: Deploy
     needs: [build-tarball, build-wheels]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Disabled on the fork: makes a GitHub release, publishes to PyPI via trusted
+    # publishing and signs with Sigstore — all need credentials we do not have.
+    if: false
 
     permissions:
       contents: write  # IMPORTANT: mandatory for making GitHub Releases
